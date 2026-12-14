@@ -728,6 +728,16 @@ let nextMeetingData = null;
 // ═══════════════════════════════════════
 // INIT
 // ═══════════════════════════════════════
+// Auto-refresh (14 Dec): the page used to load once and never again, so changes made by others never showed.
+function hubBusy() {
+  if (document.querySelector('.modal-overlay.open') || document.querySelector('.dragging')) return true;
+  const a = document.activeElement;
+  return !!(a && ['INPUT','TEXTAREA','SELECT'].includes(a.tagName));
+}
+function hubRefresh() { if (currentUser && !document.hidden && !hubBusy()) loadFromNotion(); }
+setInterval(hubRefresh, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) hubRefresh(); });
+
 function init() {
   // Restore saved meeting date/time, or default to today
   const savedDate = localStorage.getItem('mi_meetingDate');
@@ -1003,8 +1013,12 @@ function saveAgendaItem() {
     notes: document.getElementById('ai-notes').value.trim(),
     section: document.getElementById('ai-section').value,
   };
+  let agendaChanged = item;
   if (editingAgendaItem) {
     const idx = agendaItems.findIndex(i => i.id === editingAgendaItem);
+    const prev = agendaItems[idx] || {};
+    agendaChanged = {};
+    for (const k of Object.keys(item)) if ((item[k] ?? '') !== (prev[k] ?? '')) agendaChanged[k] = item[k];
     agendaItems[idx] = {...agendaItems[idx], ...item};
   } else {
     item.id = nextAgendaId++;
@@ -1017,10 +1031,10 @@ function saveAgendaItem() {
   if (editingAgendaItem) {
     const saved = agendaItems.find(i => i.id === editingAgendaItem);
     // NOTE: weekOf deliberately omitted on edit - including it re-dates the item
-    if (saved?.notionId) saveToNotion('agenda', { ...item }, saved.notionId);
+    if (saved?.notionId && Object.keys(agendaChanged).length) saveToNotion('agenda', agendaChanged, saved.notionId).catch(() => {});
   } else {
     const newest = agendaItems[agendaItems.length - 1];
-    saveToNotion('agenda', { ...item, weekOf }).then(id => { if (id) newest.notionId = id; });
+    saveToNotion('agenda', { ...item, weekOf }).then(id => { if (id) newest.notionId = id; }).catch(() => {});
   }
 }
 
@@ -1209,6 +1223,60 @@ function filterActions(filter, el) {
 }
 
 let editingActionId = null;
+let editingSnapshot = null;
+function readActionForm() {
+  return {
+    task: document.getElementById('action-task').value.trim(),
+    owner: document.getElementById('action-owner').value.trim(),
+    due: document.getElementById('action-due').value,
+    section: document.getElementById('action-section').value,
+    status: document.getElementById('action-status').value,
+    priority: document.getElementById('action-priority').value,
+    notes: document.getElementById('action-notes').value.trim(),
+  };
+}
+// Stale-edit guard (14 Dec): an edit saves ONLY the fields the user changed, after re-reading the row from Notion.
+// Before this, Edit wrote the whole form (status included) from the page's old copy, which reopened rows that
+// someone else had closed and overwrote their notes.
+async function saveActionEdit(item, data, snap) {
+  const changed = Object.keys(data).filter(k => (data[k] || '') !== (snap[k] || ''));
+  if (!changed.length) return;
+  let server = null, closedElsewhere = false;
+  try {
+    const r = await fetch(`${API_BASE}/notion-get`);
+    const d = await r.json();
+    if (Array.isArray(d.actions)) {
+      server = d.actions.find(a => a.id === item.notionId) || null;
+      closedElsewhere = !server; // notion-get returns only rows that are not Done
+    }
+  } catch (e) { console.warn('Could not re-read before save', e); }
+  if (closedElsewhere && !changed.includes('status')) {
+    actionItems = actionItems.filter(a => a !== item);
+    renderActions();
+    showToast('Someone already closed this item, so your edit was not saved. Reopen it first if it is still needed.');
+    return;
+  }
+  const out = {};
+  for (const k of changed) {
+    let v = data[k];
+    if (k === 'notes' && server && (server.notes || '') !== (snap.notes || '')) {
+      // someone else changed the notes meanwhile: keep theirs and add only what this user typed
+      const mine = data.notes || '';
+      const added = mine.startsWith(snap.notes || '') ? mine.slice((snap.notes || '').length).trim() : mine;
+      v = [server.notes || '', added].filter(Boolean).join(' | ');
+    }
+    if (k === 'priority') v = v ? v.charAt(0).toUpperCase() + v.slice(1).toLowerCase() : v;
+    if (k === 'due' && !v) v = null;
+    out[k] = v;
+  }
+  if (server) { // take everyone else's latest values for the fields this user did not touch
+    for (const k of ['task','owner','due','section','status','priority','notes']) if (!changed.includes(k) && server[k] !== undefined) item[k] = server[k];
+  }
+  Object.assign(item, out);
+  item.lastEdited = new Date().toISOString();
+  renderActions();
+  try { await saveToNotion('actions', out, item.notionId); } catch (e) { /* saveToNotion shows the toast */ }
+}
 
 function openAddAction() {
   editingActionId = null;
@@ -1237,6 +1305,7 @@ function openEditAction(id) {
   document.getElementById('action-status').value = item.status || 'In Progress';
   document.getElementById('action-priority').value = item.priority || 'Normal'; document.getElementById('action-notes').value = item.notes || '';
   document.getElementById('ownerSuggestions').classList.remove('open');
+  editingSnapshot = readActionForm(); // what the user saw when the edit opened (stale-edit guard, 14 Dec)
   openModal('modal-action');
 }
 
@@ -1254,9 +1323,10 @@ function saveAction() {
   if (editingActionId) {
     const item = actionItems.find(a => a.id === editingActionId);
     if (item) {
-      Object.assign(item, data);
-      if (item.notionId) saveToNotion('actions', data, item.notionId);
+      if (item.notionId) saveActionEdit(item, data, editingSnapshot || {});
+      else Object.assign(item, data);
     }
+    editingSnapshot = null;
     showToast('Action item updated');
   } else {
     const newItem = { id: nextActionId++, status: 'In Progress', created: new Date().toISOString().split('T')[0], ...data };
@@ -1404,14 +1474,16 @@ function saveDecision() {
   if (editingDecisionId) {
     const item = decisions.find(d => d.id === editingDecisionId);
     if (item) {
-      Object.assign(item, data);
-      if (item.notionId) saveToNotion('decisions', data, item.notionId);
+      const changed = {};
+      for (const k of Object.keys(data)) if (k !== 'fromTranscript' && (data[k] ?? '') !== (item[k] ?? '')) changed[k] = data[k];
+      Object.assign(item, changed);
+      if (item.notionId && Object.keys(changed).length) saveToNotion('decisions', changed, item.notionId).catch(() => {});
     }
     showToast('Decision updated');
   } else {
     const newItem = { id: nextDecisionId++, ...data };
     decisions.push(newItem);
-    saveToNotion('decisions', data).then(id => { if (id) newItem.notionId = id; });
+    saveToNotion('decisions', data).then(id => { if (id) newItem.notionId = id; }).catch(() => {});
     showToast('Decision logged');
   }
   closeModal('modal-decision');
@@ -2221,7 +2293,7 @@ async function loadFromNotion() {
     }
 
     // Load actions (even if empty, connection works)
-    if (data.actions?.length) {
+    if (Array.isArray(data.actions)) {
       actionItems = data.actions.map(a => ({
         id: a.id,
         task: a.task,
@@ -2332,6 +2404,7 @@ async function saveToNotion(type, data, notionId) {
   if (!res.ok) {
     const errMsg = result.error || JSON.stringify(result);
     console.error('Notion save error:', errMsg, '| Payload:', JSON.stringify(data));
+    if (typeof showToast === 'function') showToast('Not saved to Notion. Reload the hub and try again.');
     throw new Error(errMsg);
   }
   return result.id || null;
