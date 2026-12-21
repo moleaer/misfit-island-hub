@@ -30,6 +30,22 @@ function notionRequest(method, path, body) {
   });
 }
 
+// Agenda link-out button: first hyperlink in the named properties, else first URL typed in them
+function firstLink(page, names) {
+  for (const n of names) {
+    const p = page.properties?.[n];
+    const arr = p?.title || p?.rich_text || [];
+    for (const t of arr) { const u = t.href || t.text?.link?.url; if (u) return u; }
+  }
+  for (const n of names) {
+    const p = page.properties?.[n];
+    const arr = p?.title || p?.rich_text || [];
+    const m = arr.map(t => t.plain_text || '').join('').match(/https?:\/\/[^\s<>"')]+/);
+    if (m) return m[0];
+  }
+  return null;
+}
+
 function prop(page, name) {
   const p = page.properties?.[name];
   if (!p) return null;
@@ -105,6 +121,7 @@ exports.handler = async (event) => {
           duration:  prop(p, 'Duration') || 5,
           order: prop(p, 'Order'),
           notes:     prop(p, 'Notes'),
+          link:      firstLink(p, ['Topic', 'Notes']),
           weekOf:    prop(p, 'Week of'),
         })),
         decisions: (decRes.results || []).map(p => ({
