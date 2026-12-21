@@ -840,6 +840,18 @@ function renderAgenda() {
   container.appendChild(wrap);
 }
 
+// HUBLINK-1221: link-out button for agenda rows with a link (Notion hyperlink, or a URL typed in notes)
+function agendaLink(item) {
+  let u = item.link || '';
+  if (!u && item.notes) { const m = String(item.notes).match(/https?:\/\/[^\s<>"')]+/); if (m) u = m[0]; }
+  return /^https?:\/\//.test(u) ? u : '';
+}
+function agendaLinkBtn(item) {
+  const u = agendaLink(item);
+  if (!u) return '';
+  const safe = u.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+  return '<a class="hub-open-link" href="' + safe + '" target="_blank" rel="noopener" onclick="event.stopPropagation()" draggable="false" style="display:inline-block;margin-top:6px;padding:5px 12px;background:var(--blue);color:#fff;border-radius:6px;font-size:11px;font-weight:700;text-decoration:none;letter-spacing:.02em">Open &#8599;</a>';
+}
 function agendaItemHTML(item) {
   if (!window._aid) window._aid = [];
   const idx = window._aid.length;
@@ -860,6 +872,7 @@ function agendaItemHTML(item) {
     '<div class="agenda-item-left" onclick="openEditAgendaItem(window._aid[' + idx + '])" style="cursor:pointer;flex:1">',
     '<div class="agenda-item-topic">' + (item.topic || '') + '</div>',
     '<div class="agenda-item-meta">' + presenter + secBadge + notes + '</div>',
+    agendaLinkBtn(item),
     '</div>',
     '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">',
     '<div class="agenda-item-dur">' + dur + '</div>',
@@ -1545,6 +1558,7 @@ function renderROS() {
         <div class="ros-topic ${isDone?'ros-topic-done':''}">${item.topic}</div>
         ${item.presenter ? `<div class="ros-presenter">&#128100; ${item.presenter}</div>` : ''}
         ${item.notes ? `<div style="font-size:11px;color:var(--text-mid);margin-top:4px;font-style:italic">&#128203; ${item.notes}</div>` : ''}
+        ${agendaLinkBtn(item)}
         ${item._standing && item.topic === 'Action Item Review' ? `<button onclick="event.stopPropagation();goToActionsFromROS()" style="margin-top:6px;padding:5px 12px;background:var(--blue);color:#fff;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;letter-spacing:.02em">&#9989; Review Actions &rarr;</button>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:8px">
@@ -2319,6 +2333,7 @@ async function loadFromNotion() {
         duration: a.duration || 5,
         order: (a.order === null || a.order === undefined) ? null : a.order,
         notes: a.notes,
+        link: a.link || null,
         weekOf: a.weekOf,
         notionId: a.id,
       }));
